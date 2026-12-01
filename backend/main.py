@@ -40,7 +40,7 @@ try:
 except Exception:
     PSYCOPG2_AVAILABLE = False
 
-APP_VERSION = "39.0"
+APP_VERSION = "39.1"
 DB_PATH = os.getenv("FOOTBALL_DB_PATH", "football_history.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_POOL_MAX = int(os.getenv("DB_POOL_MAX", "10"))
@@ -78,25 +78,32 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("signal-fort")
 
 LEAGUES = {
-    "eng.1": "Premier League",
-    "eng.2": "EFL Championship",
-    "esp.1": "La Liga",
-    "esp.2": "Segunda División",
-    "ita.1": "Serie A",
-    "ita.2": "Serie B",
-    "ger.1": "Bundesliga",
-    "ger.2": "2. Bundesliga",
-    "fra.1": "Ligue 1",
-    "fra.2": "Ligue 2",
-    "ned.1": "Eredivisie",
-    "por.1": "Liga Portugal",
-    "bel.1": "Jupiler Pro League",
-    "tur.1": "Süper Lig",
-    "sco.1": "Scottish Premiership",
-    "uefa.champions": "UEFA Champions League",
-    "uefa.europa": "UEFA Europa League",
-    "uefa.conf": "UEFA Conference League",
-    "uefa.nations": "UEFA Nations League",
+    # Europe : championnats
+    "eng.1": "Premier League", "eng.2": "EFL Championship", "eng.3": "EFL League One", "eng.4": "EFL League Two",
+    "esp.1": "La Liga", "esp.2": "Segunda División",
+    "ita.1": "Serie A", "ita.2": "Serie B",
+    "ger.1": "Bundesliga", "ger.2": "2. Bundesliga",
+    "fra.1": "Ligue 1", "fra.2": "Ligue 2",
+    "ned.1": "Eredivisie", "por.1": "Liga Portugal", "bel.1": "Jupiler Pro League",
+    "tur.1": "Süper Lig", "sco.1": "Scottish Premiership", "gre.1": "Super League Grèce",
+    "aut.1": "Bundesliga Autriche", "sui.1": "Super League Suisse", "den.1": "Superliga Danemark",
+    "swe.1": "Allsvenskan", "nor.1": "Eliteserien", "rus.1": "Premier League Russie",
+    # Coupes
+    "eng.fa": "FA Cup", "eng.league_cup": "Carabao Cup", "esp.copa_del_rey": "Copa del Rey",
+    "ita.coppa_italia": "Coupe d'Italie", "ger.dfb_pokal": "DFB Pokal", "fra.coupe_de_france": "Coupe de France",
+    # Europe : compétitions UEFA
+    "uefa.champions": "UEFA Champions League", "uefa.europa": "UEFA Europa League",
+    "uefa.conf": "UEFA Conference League", "uefa.nations": "UEFA Nations League",
+    # Amérique du Sud
+    "chi.1": "Primera División Chili", "per.1": "Liga 1 Pérou", "arg.1": "Liga Profesional Argentine",
+    "bra.1": "Brasileirão Série A", "bra.2": "Brasileirão Série B", "col.1": "Liga BetPlay Colombie",
+    "uru.1": "Primera División Uruguay", "par.1": "Primera División Paraguay",
+    "ecu.1": "LigaPro Équateur", "ven.1": "Liga FUTVE Venezuela", "bol.1": "Primera División Bolivie",
+    "conmebol.libertadores": "Copa Libertadores", "conmebol.sudamericana": "Copa Sudamericana",
+    # Amérique du Nord et centrale
+    "mex.1": "Liga MX", "usa.1": "MLS", "concacaf.champions": "CONCACAF Champions Cup",
+    # Asie et Océanie
+    "jpn.1": "J1 League", "chn.1": "Super League Chine", "sau.1": "Saudi Pro League", "aus.1": "A-League",
 }
 
 # Caches et verrous (TTLCache n'est pas thread-safe : toujours passer par cache_get / cache_set)
