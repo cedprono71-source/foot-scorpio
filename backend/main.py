@@ -324,6 +324,18 @@ def init_db():
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS odds_snapshots (
+                event_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                sport TEXT,
+                home TEXT, away TEXT, commence TEXT,
+                btts_yes REAL, btts_no REAL,
+                bookmaker_yes TEXT,
+                taken_at TEXT,
+                PRIMARY KEY (event_id, kind)
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS backfill_log (
                 league_code TEXT NOT NULL,
                 day TEXT NOT NULL,
@@ -2208,6 +2220,114 @@ def backtest_btts(with_dc: bool = False, refit_days: int = 30):
     }
 
 
+# --- Suivi des cotes BTTS : cote d'ouverture contre cote de clôture (The Odds API) -------------
+ODDS_API_KEY = os.environ.get("ODDS_API_KEY", "")
+ODDS_SPORT = os.environ.get("ODDS_SPORT", "soccer_epl")
+ODDS_REGIONS = os.environ.get("ODDS_REGIONS", "eu")
+ODDS_MAX_CALLS_PER_RUN = 6
+odds_state = {"remaining": None, "last_run": None}
+
+def _odds_get(path: str, params: dict):
+    r = requests.get(f"https://api.the-odds-api.com/v4{path}",
+                     params={"apiKey": ODDS_API_KEY, **params}, timeout=20)
+    rem = r.headers.get("x-requests-remaining")
+    if rem is not None:
+        odds_state["remaining"] = rem
+    r.raise_for_status()
+    return r.json()
+
+def _best_btts(event_odds: dict):
+    """Meilleure cote 'Oui' (et 'Non') parmi tous les bookmakers, et le nom du bookmaker pour 'Oui'."""
+    best_yes = best_no = None
+    book_yes = None
+    for bk in event_odds.get("bookmakers", []):
+        for mk in bk.get("markets", []):
+            if mk.get("key") != "btts":
+                continue
+            for o in mk.get("outcomes", []):
+                price = o.get("price")
+                if not price:
+                    continue
+                if o.get("name") == "Yes" and (best_yes is None or price > best_yes):
+                    best_yes, book_yes = price, bk.get("title")
+                elif o.get("name") == "No" and (best_no is None or price > best_no):
+                    best_no = price
+    return best_yes, best_no, book_yes
+
+@app.get("/api/odds/snapshot")
+def odds_snapshot():
+    """À appeler toutes les 30 minutes par un cron. Enregistre la cote BTTS 'ouverture' (match dans moins de 36 h)
+    puis la cote 'clôture' (match dans moins de 90 min). Chaque cote n'est prise qu'une fois par match."""
+    if not ODDS_API_KEY:
+        raise HTTPException(status_code=400, detail="Variable ODDS_API_KEY absente (à ajouter dans Render > Environment).")
+    now = datetime.utcnow()
+    events = _odds_get(f"/sports/{ODDS_SPORT}/events", {})
+    with db() as conn:
+        done = {(r["event_id"], r["kind"]) for r in conn.execute("SELECT event_id, kind FROM odds_snapshots").fetchall()}
+    calls, saved, errors = 0, [], []
+    for ev in sorted(events, key=lambda e: e.get("commence_time", "")):
+        try:
+            start = datetime.strptime(ev["commence_time"], "%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            continue
+        minutes = (start - now).total_seconds() / 60
+        if minutes <= 0:
+            continue
+        kind = None
+        if minutes <= 90 and (ev["id"], "close") not in done:
+            kind = "close"
+        elif minutes <= 36 * 60 and (ev["id"], "open") not in done:
+            kind = "open"
+        if not kind:
+            continue
+        if calls >= ODDS_MAX_CALLS_PER_RUN:
+            break
+        calls += 1
+        try:
+            eo = _odds_get(f"/sports/{ODDS_SPORT}/events/{ev['id']}/odds",
+                           {"regions": ODDS_REGIONS, "markets": "btts", "oddsFormat": "decimal"})
+            yes, no, book = _best_btts(eo)
+            if yes is None:
+                errors.append(f"{ev.get('home_team')} - {ev.get('away_team')} : pas de cote BTTS")
+                continue
+            with db() as conn:
+                conn.execute("""
+                    INSERT INTO odds_snapshots (event_id, kind, sport, home, away, commence, btts_yes, btts_no, bookmaker_yes, taken_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(event_id, kind) DO NOTHING
+                """, (ev["id"], kind, ODDS_SPORT, ev.get("home_team"), ev.get("away_team"),
+                      ev["commence_time"], yes, no, book, now.isoformat()))
+            saved.append(f"{kind} : {ev.get('home_team')} - {ev.get('away_team')} (Oui {yes} chez {book})")
+        except Exception as e:
+            errors.append(f"{ev.get('home_team')} - {ev.get('away_team')} : {e}")
+    odds_state["last_run"] = now.isoformat()
+    return {"enregistrees": saved, "erreurs": errors, "appels_api_utilises": calls,
+            "requetes_restantes_ce_mois": odds_state["remaining"]}
+
+@app.get("/api/odds/report")
+def odds_report():
+    """Compare la cote BTTS 'Oui' d'ouverture et de clôture. Une cote d'ouverture plus haute que celle de clôture
+    veut dire que le marché a ensuite baissé cette cote."""
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT o.event_id, o.home, o.away, o.commence, o.btts_yes AS open_yes, c.btts_yes AS close_yes
+            FROM odds_snapshots o JOIN odds_snapshots c ON c.event_id = o.event_id AND c.kind = 'close'
+            WHERE o.kind = 'open' ORDER BY o.commence DESC
+        """).fetchall()
+        total_open = conn.execute("SELECT COUNT(*) AS n FROM odds_snapshots WHERE kind = 'open'").fetchone()["n"]
+    matches = [{"match": f"{r['home']} - {r['away']}", "ouverture": r["open_yes"], "cloture": r["close_yes"],
+                "evolution_pct": round((r["open_yes"] / r["close_yes"] - 1) * 100, 1)} for r in rows if r["close_yes"]]
+    n = len(matches)
+    return {
+        "matchs_avec_les_deux_cotes": n,
+        "matchs_avec_cote_douverture": total_open,
+        "ouverture_meilleure_que_cloture_pct": round(sum(1 for m in matches if m["evolution_pct"] > 0) / n * 100, 1) if n else None,
+        "evolution_moyenne_pct": round(sum(m["evolution_pct"] for m in matches) / n, 2) if n else None,
+        "requetes_restantes_ce_mois": odds_state["remaining"],
+        "derniers_matchs": matches[:20],
+    }
+
+
 @app.get("/api/calibration")
 def calibration_status():
     t, n, info = fit_temperature()
@@ -2228,95 +2348,4 @@ def tracking(days: int = 0, limit: int = 20):
         rows = [dict(r) for r in conn.execute(f"""
             SELECT event_id, league_code, home_team, away_team, p_home, p_draw, p_away, p_btts, p_over25, model,
                    components, outcome, home_score, away_score, settled_at
-            FROM predictions_log WHERE {where} ORDER BY settled_at DESC
-        """, params).fetchall()]
-        pending = conn.execute("SELECT COUNT(*) FROM predictions_log WHERE outcome IS NULL").fetchone()[0]
-        hist = conn.execute("""
-            SELECT COALESCE(SUM(CASE WHEN home_score > away_score THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN home_score = away_score THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN home_score < away_score THEN 1 ELSE 0 END), 0), COUNT(*),
-                   COALESCE(SUM(CASE WHEN home_score > 0 AND away_score > 0 THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN home_score + away_score >= 3 THEN 1 ELSE 0 END), 0)
-            FROM matches_history WHERE home_score IS NOT NULL AND away_score IS NOT NULL
-        """).fetchone()
-    if not rows:
-        return {"settled": 0, "pending": pending,
-                "message": "Aucune prédiction réglée pour l'instant. Les prédictions envoyées avec un event_id "
-                           "sont enregistrées avant le match puis réglées quand le résultat arrive."}
-
-    ps = [[r["p_home"] / 100, r["p_draw"] / 100, r["p_away"] / 100] for r in rows]
-    ys = [r["outcome"] for r in rows]
-    total = hist[3]
-    freq = [float(hist[c]) / total for c in range(3)] if total else [1 / 3] * 3
-
-    per_component: Dict[str, Tuple[list, list]] = {}
-    for r in rows:
-        try:
-            comps = json.loads(r["components"] or "{}")
-        except ValueError:
-            continue
-        for name, p in comps.items():
-            per_component.setdefault(name, ([], []))
-            per_component[name][0].append([x / 100 for x in p])
-            per_component[name][1].append(r["outcome"])
-
-    def bin_block(col, actual, base_rate):
-        sel = [(r[col] / 100.0, actual(r)) for r in rows if r.get(col) is not None]
-        return _binary_report([p for p, _ in sel], [y for _, y in sel], base_rate) if sel else None
-
-    labels = ["Domicile", "Nul", "Extérieur"]
-    recent = [{
-        "match": f"{r['home_team']} vs {r['away_team']}",
-        "probabilities": {"home_win": r["p_home"], "draw": r["p_draw"], "away_win": r["p_away"]},
-        "predicted": labels[max(range(3), key=lambda c: ps[i][c])],
-        "actual": labels[r["outcome"]],
-        "score": f"{r['home_score']} - {r['away_score']}",
-        "correct": max(range(3), key=lambda c: ps[i][c]) == r["outcome"],
-    } for i, r in enumerate(rows[:limit])]
-
-    return {
-        "settled": len(rows),
-        "pending": pending,
-        "model": _metrics(ps, ys),
-        "baseline_frequencies": _metrics([freq] * len(rows), ys),
-        "components": {name: {"matches": len(y), **_metrics(p, y)} for name, (p, y) in per_component.items()},
-        "calibration": _calibration(ps, ys),
-        "btts": bin_block("p_btts", lambda r: int(r["home_score"] > 0 and r["away_score"] > 0),
-                          float(hist[4]) / total if total else 0.5),
-        "over_2_5": bin_block("p_over25", lambda r: int(r["home_score"] + r["away_score"] >= 3),
-                              float(hist[5]) / total if total else 0.5),
-        "reliability_note": ("Moins de 200 matchs réglés : les écarts observés peuvent être du hasard."
-                             if len(rows) < 200 else "Échantillon suffisant pour une première lecture."),
-        "recent": recent,
-    }
-
-
-@app.post("/api/history/backfill")
-def start_backfill(days: int = BACKFILL_DAYS, leagues: Optional[str] = None):
-    """days : 1 à 1095. leagues : codes séparés par des virgules (ex. 'eng.1,fra.1'), toutes par défaut.
-    Reprenable : relancer la route ne retélécharge pas les jours déjà terminés."""
-    days = max(1, min(days, BACKFILL_MAX_DAYS))
-    selected = None
-    if leagues:
-        selected = [c.strip() for c in leagues.split(",") if c.strip() in LEAGUES]
-        if not selected:
-            raise HTTPException(status_code=400, detail=f"Aucune ligue valide. Codes possibles : {', '.join(LEAGUES)}")
-    if backfill_lock.locked():
-        return {"started": False, "days": days, "message": "Un chargement historique est déjà en cours."}
-    threading.Thread(target=run_backfill, args=(days, selected), daemon=True).start()
-    return {"started": True, "days": days, "leagues": selected or list(LEAGUES),
-            "message": "Chargement historique lancé en arrière-plan. Suivi : /api/history/backfill/status"}
-
-
-@app.get("/api/history/backfill/status")
-def backfill_progress():
-    with cache_lock:
-        status = dict(backfill_status)
-    total = status["total"]
-    status["progress_percent"] = round(status["completed"] * 100 / total, 1) if total else 100.0
-    return status
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+            FROM pred
