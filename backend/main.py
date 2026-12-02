@@ -2092,6 +2092,122 @@ def backtest_ensemble(save: bool = False, refit_days: int = 30):
     return result
 
 
+def _team_btts_features(matches) -> List[dict]:
+    """Pour chaque match (ordre chronologique), deux estimations de BTTS calculées avec le seul passé :
+    - team_freq : fréquence de BTTS de l'équipe à domicile (à domicile) et de l'équipe extérieure (à l'extérieur)
+    - scoring_rate : P(dom. marque) x P(ext. marque), chacune mêlant l'attaque d'une équipe et la défense de l'autre
+    Chaque taux est ramené vers la moyenne de la ligue quand l'équipe a peu de matchs (k = 6)."""
+    K, LAST = 6.0, 15
+    home_hist: Dict[str, List[Tuple[int, int]]] = {}
+    away_hist: Dict[str, List[Tuple[int, int]]] = {}
+    n = 0
+    tot_btts = tot_hs = tot_as = 0.0
+    out = []
+
+    def rate(vals, base):
+        return (sum(vals) + K * base) / (len(vals) + K)
+
+    for r in matches:
+        h, a = r["home_key"], r["away_key"]
+        hg, ag = int(r["home_score"]), int(r["away_score"])
+        b_btts = tot_btts / n if n else 0.5
+        b_hs = tot_hs / n if n else 0.5
+        b_as = tot_as / n if n else 0.5
+        hh = home_hist.get(h, [])[-LAST:]   # (a marqué, a encaissé) pour l'équipe à domicile, chez elle
+        aa = away_hist.get(a, [])[-LAST:]   # idem pour l'équipe extérieure, à l'extérieur
+        h_btts = rate([int(x > 0 and y > 0) for x, y in hh], b_btts)
+        a_btts = rate([int(x > 0 and y > 0) for x, y in aa], b_btts)
+        h_scores = rate([int(x > 0) for x, y in hh], b_hs)
+        h_concedes = rate([int(y > 0) for x, y in hh], b_as)
+        a_scores = rate([int(x > 0) for x, y in aa], b_as)
+        a_concedes = rate([int(y > 0) for x, y in aa], b_hs)
+        p_home_scores = (h_scores + a_concedes) / 2
+        p_away_scores = (a_scores + h_concedes) / 2
+        clamp = lambda v: min(0.95, max(0.05, v))
+        out.append({"team_freq": clamp((h_btts + a_btts) / 2), "scoring_rate": clamp(p_home_scores * p_away_scores)})
+        home_hist.setdefault(h, []).append((hg, ag))
+        away_hist.setdefault(a, []).append((ag, hg))
+        n += 1
+        tot_btts += int(hg > 0 and ag > 0)
+        tot_hs += int(hg > 0)
+        tot_as += int(ag > 0)
+    return out
+
+
+@app.get("/api/backtest/btts")
+def backtest_btts(with_dc: bool = False, refit_days: int = 30):
+    """Compare plusieurs façons de prévoir BTTS sur les matchs passés (walk-forward, sans regarder l'avenir).
+    Réglage du mélange sur 20 % des matchs, test final sur les 20 % suivants.
+    with_dc=true utilise Dixon-Coles (plus fidèle à l'appli mais plus long) ; sinon le modèle Poisson."""
+    matches = load_finished_matches()
+    rows = build_walk_forward(True, matches)
+    n = len(rows)
+    t1, t2 = int(n * 0.6), int(n * 0.8)
+    if n < 300 or n - t2 < 50:
+        raise HTTPException(status_code=400,
+                            detail=f"Historique insuffisant ({n} matchs). Lance /api/history/backfill avec plus de jours.")
+    feats = _team_btts_features(matches)
+    model_name = "poisson"
+    for k in range(n):
+        rows[k]["model_a"] = rows[k]["poisson_btts"]
+    if with_dc:
+        refit_days = max(7, min(refit_days, 120))
+        _, dc_extra = dc_walk_forward(to_dc_tuples(matches), t1, refit_days)
+        for k in range(t1, n):
+            if k in dc_extra:
+                rows[k]["model_a"] = dc_extra[k][0]
+        model_name = "dixon_coles"
+    tune, test = list(range(t1, t2)), list(range(t2, n))
+    base = sum(r["btts_y"] for r in rows[:t1]) / t1
+    y_tune = [rows[k]["btts_y"] for k in tune]
+    y_test = [rows[k]["btts_y"] for k in test]
+
+    def team_mix(k):
+        return (feats[k]["team_freq"] + feats[k]["scoring_rate"]) / 2
+
+    best_w, best_ll = 0.0, float("inf")
+    for w10 in range(0, 11):
+        w = w10 / 10.0
+        ps = [w * rows[k]["model_a"] + (1 - w) * team_mix(k) for k in tune]
+        ll = _binary_metrics(ps, y_tune)["log_loss"]
+        if ll < best_ll:
+            best_w, best_ll = w, ll
+
+    variants = {
+        "moyenne_de_la_ligue": [base] * len(test),
+        f"modele_{model_name}_brut": [rows[k]["model_a"] for k in test],
+        f"modele_{model_name}_ramene_a_la_moyenne_30_70": [0.3 * rows[k]["model_a"] + 0.7 * base for k in test],
+        "frequence_btts_des_equipes": [feats[k]["team_freq"] for k in test],
+        "taux_de_buts_marques_encaisses": [feats[k]["scoring_rate"] for k in test],
+        "equipes_combinees": [team_mix(k) for k in test],
+        f"melange_modele_equipes_poids_modele_{best_w}": [
+            best_w * rows[k]["model_a"] + (1 - best_w) * team_mix(k) for k in test],
+    }
+
+    def picks(ps):
+        res = {}
+        for thr in (0.55, 0.60, 0.65):
+            sel = [y for p, y in zip(ps, y_test) if p >= thr]
+            res[f"proba_>={int(thr * 100)}%"] = ({"matchs": len(sel), "BTTS_reel": f"{sum(sel) / len(sel) * 100:.1f}%"}
+                                                if sel else {"matchs": 0})
+        return res
+
+    report, best_name, best_val = {}, None, float("inf")
+    base_ll = _binary_metrics(variants["moyenne_de_la_ligue"], y_test)["log_loss"]
+    for name, ps in variants.items():
+        m = _binary_metrics(ps, y_test)
+        report[name] = {**m, "bat_la_moyenne": m["log_loss"] < base_ll, "paris_a_haute_proba": picks(ps)}
+        if name != "moyenne_de_la_ligue" and m["log_loss"] < best_val:
+            best_name, best_val = name, m["log_loss"]
+    return {
+        "matchs_test": len(test), "matchs_reglage": len(tune), "btts_reel_en_test_pct": round(sum(y_test) / len(y_test) * 100, 1),
+        "moyenne_de_reference_pct": round(base * 100, 1),
+        "lecture": "log_loss : plus bas = mieux. 'bat_la_moyenne' = fait mieux que dire toujours la moyenne de la ligue.",
+        "meilleure_methode": best_name if best_val < base_ll else "aucune ne bat la moyenne de la ligue",
+        "resultats": report,
+    }
+
+
 @app.get("/api/calibration")
 def calibration_status():
     t, n, info = fit_temperature()
