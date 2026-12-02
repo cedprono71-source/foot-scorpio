@@ -741,6 +741,36 @@ def league_goal_averages(league_code: str) -> Tuple[float, float]:
     )
 
 
+# Poids du modèle pour BTTS / Plus de 2.5 buts : le modèle ne bat pas la fréquence moyenne
+# (0.6956 contre 0.6713 et 0.6854 contre 0.6761), on le ramène donc fortement vers la moyenne de la ligue.
+BINARY_MODEL_WEIGHT = 0.30
+
+def league_base_rates(league_code: str) -> Tuple[float, float]:
+    """Fréquence réelle de BTTS et de plus de 2.5 buts dans la ligue (en %)."""
+    league_name = LEAGUES.get(league_code, league_code)
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT home_score, away_score FROM matches_history
+            WHERE home_score IS NOT NULL AND away_score IS NOT NULL
+            AND league = ?
+            ORDER BY date DESC LIMIT 1000
+        """, (league_name,)).fetchall()
+        if len(rows) < 50:
+            rows = conn.execute("""
+                SELECT home_score, away_score FROM matches_history
+                WHERE home_score IS NOT NULL AND away_score IS NOT NULL
+                ORDER BY date DESC LIMIT 1000
+            """).fetchall()
+    if not rows:
+        return 52.0, 52.0
+    n = len(rows)
+    btts = sum(1 for r in rows if r["home_score"] > 0 and r["away_score"] > 0) / n * 100
+    over = sum(1 for r in rows if r["home_score"] + r["away_score"] >= 3) / n * 100
+    return btts, over
+
+def shrink_binary(model_pct: float, base_pct: float, w: float = BINARY_MODEL_WEIGHT) -> float:
+    return w * model_pct + (1 - w) * base_pct
+
 def elo_update(ratings: Dict[str, float], h: str, a: str, hs: int, as_: int) -> None:
     rh, ra = ratings.get(h, 1500.0), ratings.get(a, 1500.0)
     expected_h = 1.0 / (1.0 + 10 ** ((ra - (rh + HOME_ELO_ADV)) / 400.0))
@@ -1358,6 +1388,74 @@ def combine_components(components: Dict[str, dict], wdict: Dict[str, float]) -> 
     return {k: round(v * 100 / s, 1) for k, v in final.items()}, used
 
 
+# --- Calibration 1N2 (un seul réglage : la "température") ---------------------------------
+# Tant qu'il y a moins de CALIB_MIN_MATCHES matchs réglés, rien n'est modifié.
+CALIB_MIN_MATCHES = 300
+CALIB_T_MIN, CALIB_T_MAX = 0.80, 1.25
+calib_cache = {"at": 0.0, "t": 1.0, "n": 0}
+
+def apply_temperature(final: dict, t: float) -> dict:
+    """t < 1 : le modèle devient plus affirmé ; t > 1 : plus prudent ; t = 1 : inchangé."""
+    if abs(t - 1.0) < 1e-9:
+        return final
+    raw = {k: max(final[k], 0.01) ** (1.0 / t) for k in OUTCOMES}
+    s_ = sum(raw.values()) or 1.0
+    return {k: round(v * 100 / s_, 1) for k, v in raw.items()}
+
+def _calib_rows():
+    """Probabilités brutes (avant calibration), recalculées depuis les modèles enregistrés, et résultats."""
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT components, outcome FROM predictions_log WHERE outcome IS NOT NULL
+        """).fetchall()
+    weights = load_weights()
+    data = []
+    for r in rows:
+        try:
+            comps = json.loads(r["components"] or "{}")
+            if not comps:
+                continue
+            wd = weights["with_ml"] if "ml" in comps else weights["without_ml"]
+            probs, _ = combine_components(comps, wd)
+            data.append(([probs[k] / 100.0 for k in OUTCOMES], r["outcome"]))
+        except Exception:
+            continue
+    return data
+
+def fit_temperature() -> Tuple[float, int, dict]:
+    data = _calib_rows()
+    n = len(data)
+    if n < CALIB_MIN_MATCHES:
+        return 1.0, n, {}
+    def ll(t):
+        total = 0.0
+        for p, y in data:
+            q = [max(x, 1e-6) ** (1.0 / t) for x in p]
+            total += -math.log(q[y] / sum(q))
+        return total / len(data)
+    best_t, best = 1.0, ll(1.0)
+    t = CALIB_T_MIN
+    while t <= CALIB_T_MAX + 1e-9:
+        v = ll(t)
+        if v < best - 1e-6:
+            best_t, best = round(t, 2), v
+        t += 0.01
+    return best_t, n, {"log_loss_avant": round(ll(1.0), 4), "log_loss_apres": round(best, 4)}
+
+def get_temperature() -> float:
+    now = time.time()
+    with cache_lock:
+        if now - calib_cache["at"] < 3600:
+            return calib_cache["t"]
+    try:
+        t, n, _ = fit_temperature()
+    except Exception:
+        logger.exception("Calibration impossible, aucune correction appliquée")
+        t, n = 1.0, 0
+    with cache_lock:
+        calib_cache.update(at=now, t=t, n=n)
+    return t
+
 def calculate_surgical_consensus(home_key: str, away_key: str, league_code="eng.1") -> dict:
     details = build_features(home_key, away_key, league_code)
     dc = dc_prediction(home_key, away_key, league_code)
@@ -1370,6 +1468,7 @@ def calculate_surgical_consensus(home_key: str, away_key: str, league_code="eng.
         components["ml"] = ml
     weights = load_weights()
     final, used = combine_components(components, weights["with_ml"] if ml else weights["without_ml"])
+    final = apply_temperature(final, get_temperature())
 
     # Le modèle Dixon-Coles (s'il est disponible) fournit aussi xG, scores exacts, BTTS et over 2.5.
     dist = dc or details["poisson"]
@@ -1378,12 +1477,16 @@ def calculate_surgical_consensus(home_key: str, away_key: str, league_code="eng.
     labels = {"dc": "Dixon-Coles", "poisson": "Poisson (forme)", "elo": "Elo", "ml": "LogisticRegression"}
     method = " + ".join(labels[n] for n in used)
 
+    base_btts, base_over = league_base_rates(league_code)
+    btts_final = shrink_binary(dist["btts"], base_btts)
+    over_final = shrink_binary(dist["over25"], base_over)
+
     return {
         **final,
         "home_exp": home_exp,
         "away_exp": away_exp,
-        "btts_prob": round(dist["btts"], 1),
-        "over_25_prob": round(dist["over25"], 1),
+        "btts_prob": round(btts_final, 1),
+        "over_25_prob": round(over_final, 1),
         "top_exact_scores": dist["scores"][:3],
         "all_exact_scores": dist["scores"],
         "model": method,
@@ -1987,6 +2090,13 @@ def backtest_ensemble(save: bool = False, refit_days: int = 30):
                 logger.exception("Impossible d'enregistrer les poids")
                 result["saved"] = False
     return result
+
+
+@app.get("/api/calibration")
+def calibration_status():
+    t, n, info = fit_temperature()
+    return {"matchs_regles": n, "minimum_requis": CALIB_MIN_MATCHES, "active": n >= CALIB_MIN_MATCHES,
+            "temperature": t, **info}
 
 
 @app.get("/api/tracking")
