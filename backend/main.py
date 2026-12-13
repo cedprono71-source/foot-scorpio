@@ -1611,7 +1611,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
+from cotes_1n2 import create_router
+app.include_router(create_router(db, normalize_name))
 
 class MatchRequest(BaseModel):
     home_team: str = Field(min_length=1, max_length=100)
