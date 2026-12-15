@@ -100,6 +100,8 @@ LEAGUES = {
     "col.1": "Liga BetPlay Colombie", "ecu.1": "LigaPro Équateur", "par.1": "Primera División Paraguay",
     # Demandés : Chili, Pérou, Uruguay
     "chi.1": "Primera División Chili", "per.1": "Liga 1 Pérou", "uru.1": "Primera División Uruguay",
+    "rsa.1": "Premiership Afrique du Sud",
+    "fra.coupe_de_france": "Coupe de France",
 }
 
 # Caches et verrous (TTLCache n'est pas thread-safe : toujours passer par cache_get / cache_set)
